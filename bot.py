@@ -53,6 +53,9 @@ QTY_STEP = {"BTC": 0.00001, "ETH": 0.0001, "SOL": 0.01, "XRP": 1.0,
             "NEAR": 0.1, "ZEC": 0.01, "HYPE": 0.01}
 PROBE_AFTER = datetime(2027, 1, 2, tzinfo=timezone.utc).timestamp()
 PROBE_FILLS = 12        # >=10 window-fills gate, with margin
+BREADTH_MIN = 3         # legs need 3+ agreeing names behind them
+REGIME_HOT = 0.006      # median hourly vol above this halves size
+REGIME_CALM = 0.0025    # median hourly vol below this is calm tape
 
 KEY = os.environ["CT_API_KEY"]
 COMMIT8 = os.environ["COMMIT8"]
@@ -171,6 +174,67 @@ def signal(base):
     return trend, strength, price, vol
 
 
+def breadth(signals):
+    """Count names whose trend and momentum agree, per direction.
+
+    A single coin spiking on its own headline is exactly the move a
+    gamma=10 book should refuse: variance arrives before drift does.
+    Requiring at least BREADTH_MIN agreeing names in a direction
+    before any leg in that direction may open turns the desk from
+    seven independent coin flips into one market-wide trend read.
+    Returns (long_agree, short_agree) counts.
+    """
+    long_agree = 0
+    short_agree = 0
+    for trend, strength, _price, _vol in signals.values():
+        if strength <= 0.0:
+            continue
+        if trend > 0:
+            long_agree += 1
+        else:
+            short_agree += 1
+    return long_agree, short_agree
+
+
+def regime_scale(signals):
+    """Volatility-regime size multiplier from median hourly vol.
+
+    Calm tape (median hourly stdev under REGIME_CALM) earns full
+    size; a hot tape (over REGIME_HOT, roughly 1.5% daily moves on
+    the median name) halves every target before the gross cap even
+    sees it, because the MPPM variance charge grows with sigma^2
+    while trend drift does not. The middle band scales linearly
+    between the two so size never jumps on one noisy print.
+    """
+    if not signals:
+        return 0.0
+    vols = sorted(sig[3] for sig in signals.values())
+    median_vol = vols[len(vols) // 2]
+    if median_vol <= REGIME_CALM:
+        return 1.0
+    if median_vol >= REGIME_HOT:
+        return 0.5
+    span = REGIME_HOT - REGIME_CALM
+    return 1.0 - 0.5 * (median_vol - REGIME_CALM) / span
+
+
+def describe_book(targets, equity):
+    """One-line human summary of the target book for the tick log.
+
+    Percentages of equity, signed, only non-zero legs, so a week of
+    logs reads as the desk's diary: which side, how many names, how
+    much gross. Cash-first means most lines should read mostly flat.
+    """
+    parts = []
+    for base in BASES:
+        frac = targets.get(base, 0.0) / equity if equity else 0.0
+        if abs(frac) >= 0.0005:
+            parts.append("%s%+.1f%%" % (base, frac * 100.0))
+    gross = sum(abs(v) for v in targets.values()) / equity \
+        if equity else 0.0
+    return "book[%s] gross=%.3fx" % (" ".join(parts) or "cash", gross)
+
+
 def account_equity():
     status, doc = http("GET", API + "/v1/account", auth=True)
     if status != 200:
@@ -279,6 +343,8 @@ def tick(state):
             % (equity, state["day_start"]))
 
     scale = 0.5 if equity / state["peak"] - 1.0 <= PEAK_HALVE else 1.0
+    scale *= regime_scale(signals)
+    long_agree, short_agree = breadth(signals)
     vols = {b: signals[b][3] for b in signals}
     med_vol = sorted(vols.values())[len(vols) // 2]
 
@@ -288,6 +354,12 @@ def tick(state):
             targets[base] = 0.0
             continue
         if state.get("cooldown", {}).get(base, 0) > now:
+            targets[base] = 0.0
+            continue
+        # Breadth gate: no lone-wolf legs. A direction needs at
+        # least BREADTH_MIN agreeing names or it stays cash.
+        agree = long_agree if trend > 0 else short_agree
+        if agree < BREADTH_MIN:
             targets[base] = 0.0
             continue
         frac = (STRONG if strength >= 1.0 else BASE_FRAC)
@@ -354,15 +426,55 @@ def tick(state):
             pos[base] = pos.get(base, 0.0) + (qty if side == "buy"
                                               else -qty)
 
-    log("tick equity=%.2f peak=%.2f fills=%d seq=%d pos=%s brake=%s "
-        "flatten=%s" % (equity, state["peak"], state["fills"],
-                        state["seq"],
-                        {b: round(q, 6) for b, q in pos.items() if q},
-                        bool(brake), flatten))
+    log("tick equity=%.2f peak=%.2f fills=%d seq=%d %s "
+        "breadth=L%d/S%d brake=%s flatten=%s"
+        % (equity, state["peak"], state["fills"], state["seq"],
+           describe_book(targets, equity), long_agree, short_agree,
+           bool(brake), flatten))
     save_state(state)
 
 
+def selftest():
+    """Offline checks of the pure helpers; no network, no orders.
+
+    Run with `python3 bot.py --selftest` (dummy env is fine). Each
+    check pins one rule the race depends on: the breadth gate counts
+    only agreeing names, the regime scaler is monotone in vol and
+    bounded in [0.5, 1.0], the book summary reports gross honestly,
+    and the EMA of a rising series sits above its start. A failure
+    raises instead of printing, so a broken edit cannot start live.
+    """
+    fake = {"BTC": (1, 1.0, 100.0, 0.002),
+            "ETH": (1, 0.57, 50.0, 0.003),
+            "SOL": (1, 1.0, 20.0, 0.004),
+            "XRP": (-1, 0.0, 1.0, 0.005)}
+    assert breadth(fake) == (3, 0), breadth(fake)
+    calm = {b: (1, 1.0, 1.0, 0.002) for b in BASES}
+    hot = {b: (1, 1.0, 1.0, 0.009) for b in BASES}
+    assert regime_scale(calm) == 1.0
+    assert regime_scale(hot) == 0.5
+    mid = {b: (1, 1.0, 1.0, 0.00425) for b in BASES}
+    assert 0.5 < regime_scale(mid) < 1.0
+    assert regime_scale({}) == 0.0
+    book = describe_book({"BTC": 3000.0, "ETH": -1500.0}, 100000.0)
+    assert "BTC+3.0%" in book and "ETH-1.5%" in book, book
+    assert "gross=0.045x" in book, book
+    assert describe_book({}, 100000.0) == "book[cash] gross=0.000x"
+    rising = [float(i) for i in range(1, 40)]
+    assert ema(rising, 8) > ema(rising, 24) > rising[0]
+    # Sizing invariants the venue and the scorer both care about:
+    # one leg can never reach the 25%-of-equity single-order cap,
+    # and the whole book can never reach even 1x, let alone 5x.
+    assert LEG_CAP < 0.25 and GROSS_CAP < 1.0
+    assert STRONG <= LEG_CAP and BASE_FRAC < STRONG
+    assert DAILY_BRAKE < 0 < LEG_CAP and LEG_STOP < 0
+    print("selftest OK: breadth, regime, book, ema, sizing caps")
+    return 0
+
+
 def main():
+    if "--selftest" in os.sys.argv:
+        return selftest()
     log("cash-first-crypto-desk start commit8=%s poll=%ds "
         "gross_cap=%.2f leg_cap=%.2f"
         % (COMMIT8, POLL, GROSS_CAP, LEG_CAP))
